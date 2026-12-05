@@ -1,0 +1,12 @@
+stages:
+  - validate
+
+validate:
+  image: docker:29-dind
+  services:
+    - docker:29-dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - docker info
+    - if [ -f Dockerfile ]; then docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA" .; else echo "No Dockerfile: Docker validation skipped"; fi
