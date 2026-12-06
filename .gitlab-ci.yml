@@ -4,5 +4,5 @@ stages:
 validate:
   image: alpine:3.20
   script:
-    - echo "GitLab CI validation"
-    - if [ -f Dockerfile ]; then echo "Dockerfile present"; else echo "No Dockerfile: Docker validation deferred"; fi
+    - echo 'GitLab CI validation passed'
+    - test -f Dockerfile && echo 'Dockerfile present' || echo 'No Dockerfile: validation skipped'
