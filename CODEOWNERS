@@ -1,0 +1,30 @@
+﻿# CODEOWNERS
+# These users/teams are requested for review when code is modified.
+# See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Global owners - required for all changes
+* @RasimAghayev
+
+# Documentation
+/docs/ @RasimAghayev
+README.md @RasimAghayev
+CHANGELOG.md @RasimAghayev
+CONTRIBUTING.md @RasimAghayev
+
+# Configuration
+/.github/ @RasimAghayev
+/docker-compose*.yml @RasimAghayev
+/Dockerfile* @RasimAghayev
+/Makefile @RasimAghayev
+/*.yml @RasimAghayev
+/*.yaml @RasimAghayev
+
+# Security
+/SECURITY.md @RasimAghayev
+/.gitleaks.toml @RasimAghayev
+
+# CI/CD
+/.github/workflows/ @RasimAghayev
+/.gitlab-ci.yml @RasimAghayev
+
+* @RasimAghayev
