@@ -1,0 +1,33 @@
+# GOLDEN RULE GR-06 — required status check on main, preview and test. Do not edit in a repo; change the template (owner only).
+name: branch-flow-guard
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+    branches: [main, preview, test]
+permissions: {}
+jobs:
+  branch-flow-guard:
+    name: branch-flow-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Enforce <type>/<issue>-<slug> → test → preview → main, bots → preview
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          ok()   { echo "OK: '$HEAD' -> '$BASE'"; exit 0; }
+          fail() { echo "::error title=GR-06 branch flow violated::'$HEAD' -> '$BASE' is not allowed. $1"; exit 1; }
+          if [ "$HEAD_REPO" != "$REPO" ] && [ "$BASE" != "test" ]; then fail "Fork PRs may only target test."; fi
+          case "$BASE" in
+            main)    [ "$HEAD" = "preview" ] && ok
+                     fail "main accepts PRs only from preview." ;;
+            preview) if [ "$HEAD" = "test" ] || [[ "$HEAD" == dependabot/* ]] || [[ "$HEAD" == renovate/* ]]; then ok; fi
+                     fail "preview accepts PRs only from test, dependabot/* or renovate/*." ;;
+            test)    [[ "$HEAD" =~ ^(feat|fix|chore|docs|test|refactor|perf|ci|build|style|security|sync)/[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && ok
+                     fail "test accepts only <type>/<issue>-<slug> branches (types: feat fix chore docs test refactor perf ci build style security sync)." ;;
+          esac
+          fail "Unexpected base branch."

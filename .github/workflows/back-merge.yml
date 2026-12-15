@@ -1,0 +1,43 @@
+# CONSTITUTION §5 — keeps test ⊇ preview after bot updates land on preview (prevents stale test / divergence).
+name: back-merge
+on:
+  push:
+    branches: [preview]
+  schedule:
+    - cron: "0 10 * * 1"   # Monday, after Dependabot's 06:00 Asia/Baku run
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: back-merge
+  cancel-in-progress: false
+jobs:
+  back-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.AUTOMATION_TOKEN || github.token }}
+      - name: Open preview → test back-merge PR when preview has commits test lacks
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN || github.token }}
+          HAS_AUTOMATION_TOKEN: ${{ secrets.AUTOMATION_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          git fetch origin preview test
+          n=$(git rev-list --count --no-merges origin/test..origin/preview)
+          if [ "$n" -eq 0 ]; then echo "test already contains all preview work"; exit 0; fi
+          if gh pr list --base test --state open --json headRefName -q '.[].headRefName' | grep -q '^sync/back-merge-'; then
+            echo "A back-merge PR is already open"; exit 0
+          fi
+          br="sync/back-merge-$(date -u +%Y%m%d-%H%M)"
+          git push origin "refs/remotes/origin/preview:refs/heads/$br"
+          gh pr create --base test --head "$br" \
+            --title "chore(sync): back-merge preview into test" \
+            --body "Automated back-merge (CONSTITUTION §5): preview has $n commit(s) that test lacks, typically Dependabot updates. Merge with a **merge commit**."
+          if [ "$HAS_AUTOMATION_TOKEN" != "true" ]; then
+            echo "::warning::AUTOMATION_TOKEN is not set: a PR opened by GITHUB_TOKEN does not trigger required checks. Set the secret (Actions + Dependabot)."
+          fi

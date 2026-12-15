@@ -1,0 +1,27 @@
+# GR-13: weekly, Monday, into preview; green → auto-merge (dependabot-automerge.yml), red → manual review.
+# P05: add one block per detected ecosystem; list every manifest directory under `directories`.
+# Security-update PRs are disabled at repo level (they would target main) — alerts are fixed through this flow.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directories: ["/"]
+    target-branch: "preview"
+    schedule: &weekly
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Asia/Baku"
+    labels: ["dependencies", "area:ci"]
+    commit-message: { prefix: "ci", include: "scope" }
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: "composer"
+    directories: ["/"]
+    target-branch: "preview"
+    schedule: *weekly
+    labels: ["dependencies"]
+    commit-message: { prefix: "build", include: "scope" }
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]

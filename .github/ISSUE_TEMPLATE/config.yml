@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/RasimAghayev/REPO/security/advisories/new
+    about: Report privately via GitHub Security Advisories — never in a public issue.
+  - name: Documentation (wiki)
+    url: https://github.com/RasimAghayev/REPO/wiki
+    about: Read how the project works first.
