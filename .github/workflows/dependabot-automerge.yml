@@ -2,7 +2,9 @@
 # Requires: repo setting allow_auto_merge=true and required status checks on the preview ruleset.
 # Optional: Dependabot secret AUTOMATION_TOKEN (fine-grained PAT) so the merge triggers post-merge workflows.
 name: dependabot-automerge
-on: pull_request
+on:
+  pull_request:
+    branches: [preview]
 permissions:
   contents: write
   pull-requests: write
