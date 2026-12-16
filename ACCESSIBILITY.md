@@ -12,7 +12,7 @@ We target **WCAG 2.2 level AA** for every user interface we ship (web UI, docs s
 - Keyboard-only navigation, 200% zoom, reduced motion, high-contrast modes
 
 ## How we check
-Automated axe-core checks in CI (Playwright), manual keyboard and screen-reader passes before each release.
+Manual keyboard and screen-reader passes before each release. Automated axe-core checks are not in CI yet.
 
 ## Known limitations
 No accessibility audit has been completed yet; findings will be tracked in issues labelled `accessibility`.

@@ -4,7 +4,7 @@ on:
   push:
     branches: [preview]
   schedule:
-    - cron: "0 10 * * 1"   # Monday, after Dependabot's 06:00 Asia/Baku run
+    - cron: "0 10 * * 1"   # Monday 10:00 UTC (14:00 Asia/Baku), after Dependabot's 06:00 Asia/Baku run
   workflow_dispatch:
 permissions:
   contents: write
