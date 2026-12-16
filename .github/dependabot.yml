@@ -8,6 +8,7 @@ updates:
     directories: ["/"]
     target-branch: "preview"
     schedule: { interval: "weekly", day: "monday", time: "06:00", timezone: "Asia/Baku" }
+    cooldown: { default-days: 7 }
     labels: ["dependencies", "area:ci"]
     commit-message: { prefix: "ci", include: "scope" }
     groups:
@@ -17,6 +18,7 @@ updates:
     directories: ["/"]
     target-branch: "preview"
     schedule: { interval: "weekly", day: "monday", time: "06:00", timezone: "Asia/Baku" }
+    cooldown: { default-days: 7 }
     labels: ["dependencies"]
     commit-message: { prefix: "build", include: "scope" }
     groups:
