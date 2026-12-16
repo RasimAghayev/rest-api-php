@@ -1,0 +1,27 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["type:fix", "triage"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened?, description: Include the observed vs expected behaviour. }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes: { label: Steps to reproduce (Docker), placeholder: "1. docker compose up -d\n2. …" }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: Version / commit SHA }
+  - type: textarea
+    id: logs
+    attributes: { label: Logs, render: shell, description: Remove secrets and personal data. }
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues
+          required: true
+        - label: This is not a security vulnerability (those go to SECURITY.md)
+          required: true
