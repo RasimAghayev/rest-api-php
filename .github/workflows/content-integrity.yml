@@ -21,32 +21,67 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Pinned: GitHub's default for bash. The script is also pipefail-safe (base64 -d is wrapped in `|| true` and fed
+        # by a here-string), but do not switch to `shell: bash` (-eo pipefail) without rerunning the detector test suite.
+        shell: bash -e {0}
         run: |
           set -u
           TEXT_RE='(\.(md|markdown|mdx|ya?ml|json|jsonc|toml|txt|cff|cfg|ini|conf|sh|bash|ps1|py|js|ts|php|go|java|rb|rs|xml|html|css|sql|env\.example|editorconfig|gitignore|gitattributes|dockerignore|prettierrc|npmrc)|(^|/)(LICENSE|LICENCE|COPYING|CODEOWNERS|NOTICE|AUTHORS|Dockerfile|Makefile|Procfile)(\.[A-Za-z]+)?)$'
+          SECRET_RE='(secret|passw|token|credential|apikey|api_key|private|\.key$|\.pem$|(^|/)\.env)'
+          # od -tu1 bytes -> exit 0 if valid UTF-8 text: >= 30 chars, has whitespace, <= 5% control chars.
+          UTF8_TEXT_AWK='{for(i=1;i<=NF;i++){b=$i+0; n++
+            if(need>0){ if(b<128||b>191){bad=1; exit} need--; if(need==0) chars++; continue }
+            if(b<128){ chars++; if(b==9||b==10||b==13||b==32) ws++; else if(b<32||b==127) ctrl++; continue }
+            if(b>=194&&b<=223) need=1; else if(b>=224&&b<=239) need=2; else if(b>=240&&b<=244) need=3; else {bad=1; exit}
+          }}
+          END{ if(bad || (need>0 && n<4000)) exit 1; if(chars<30 || ws<1 || ctrl*20>chars) exit 1 }'
+          # Workflow-command escaping: names and text must not start their own "::" command (newline/CR in a name or text).
+          esc_data() { local s=${1//\%/%25}; s=${s//$'\r'/%0D}; s=${s//$'\n'/%0A}; printf '%s' "$s"; }
+          esc_prop() { local s; s=$(esc_data "$1"); s=${s//:/%3A}; s=${s//,/%2C}; printf '%s' "$s"; }
+          # Fail closed: a gate that cannot list the changed files must not pass.
+          for sha in "${BASE_SHA:-}" "${HEAD_SHA:-}"; do
+            git rev-parse -q --verify "$sha^{commit}" > /dev/null \
+              || { echo "::error::cannot resolve commit '$(esc_data "$sha")' (BASE_SHA/HEAD_SHA); changed files unknown"; exit 1; }
+          done
+          list=$(mktemp)
+          # Three-dot: only what the PR changed since the merge base (a branch behind base must not inherit base's files).
+          # --no-renames: a renamed file is reported as added (A), so its new path is checked too.
+          # -z + core.quotepath=false: non-ASCII and special file names arrive verbatim (quoted names fail [ -f ]).
+          # T: a symlink replaced by a regular file (type change) is checked too.
+          git -c core.quotepath=false diff --name-only -z --no-renames --diff-filter=AMT "$BASE_SHA...$HEAD_SHA" > "$list" \
+            || { echo "::error::git diff $(esc_data "$BASE_SHA...$HEAD_SHA") failed (no merge base?); changed files unknown"; exit 1; }
           hits=0
-          while IFS= read -r f; do
+          B64_RE='^[A-Za-z0-9+/]+={0,2}$'; HEX_RE='^[0-9A-Fa-f]+$'
+          while IFS= read -r -d '' f; do
+            [ -L "$f" ] && continue   # never follow symlinks (could point outside the repo)
             [ -f "$f" ] || continue
+            p=$f; case $p in -*) p=./$p ;; esac   # a name like "-n.yml" must not become an option of sed/grep/head
+            fp=$(esc_prop "$f")
             printf '%s' "$f" | grep -qiE "$TEXT_RE" || continue
-            size=$(wc -c < "$f"); [ "$size" -ge 24 ] && [ "$size" -le 2000000 ] || continue
+            size=$(wc -c < "$p"); [ "$size" -ge 24 ] && [ "$size" -le 2000000 ] || continue
             # YAML whose line breaks became spaces (one line, block style, indentation runs left inside).
-            if printf '%s' "$f" | grep -qiE '\.ya?ml$' && [ "$(wc -l < "$f")" -le 1 ] && [ "$size" -gt 60 ]; then
-              c1=$(sed 's/^\xef\xbb\xbf//' "$f" | head -c 1)
-              if [ "$c1" != "{" ] && [ "$c1" != "[" ] && grep -qE '[^ ]   +[^ ]' "$f"; then
-                echo "::error file=$f::YAML is collapsed onto one line (line breaks replaced by spaces). Restore the multi-line file."
+            if printf '%s' "$f" | grep -qiE '\.ya?ml$' && [ "$(wc -l < "$p")" -le 1 ] && [ "$size" -gt 60 ]; then
+              l1=''; IFS= read -r l1 < "$p" || true; l1=${l1#$'\xef\xbb\xbf'}; c1=${l1:0:1}
+              if [ "$c1" != "{" ] && [ "$c1" != "[" ] && grep -qE '[^ ]   +[^ ]' "$p"; then
+                echo "::error file=$fp::YAML is collapsed onto one line (line breaks replaced by spaces). Restore the multi-line file."
                 hits=$((hits + 1)); continue
               fi
             fi
-            flat=$(tr -d ' \t\r\n' < "$f"); len=${#flat}
-            [ "$len" -ge 24 ] && [ $((len % 4)) -eq 0 ] || continue
-            printf '%s' "$flat" | grep -qE '^[A-Za-z0-9+/]+={0,2}$' || continue
-            dec=$(printf '%s' "$flat" | base64 -d 2>/dev/null | head -c 4000) || continue
-            [ -n "$dec" ] || continue
-            total=$(printf '%s' "$dec" | wc -c)
-            bad=$(printf '%s' "$dec" | LC_ALL=C tr -d '\t\n\r\040-\176\200-\377' | wc -c)
-            [ "$total" -gt 0 ] && [ $((bad * 100 / total)) -le 5 ] || continue
-            echo "::error file=$f::content is base64-encoded text (decodes to: $(printf '%s' "$dec" | head -n1 | cut -c1-60)). Commit the decoded file."
+            flat=$(tr -d ' \t\r\n' < "$p"); len=${#flat}
+            [ "$len" -ge 40 ] || continue   # short tokens (ids, md5, one long word) never qualify
+            [[ $flat =~ $B64_RE ]] || continue
+            [[ $flat =~ $HEX_RE ]] && continue   # hex digests are not base64 text
+            case "$flat" in   # padding is optional: padded must be a multiple of 4, unpadded is padded here
+              *=) [ $((len % 4)) -eq 0 ] || continue ;;
+              *) case $((len % 4)) in 1) continue ;; 2) flat="$flat==" ;; 3) flat="$flat=" ;; esac ;;
+            esac
+            { base64 -d <<< "$flat" 2>/dev/null || true; } | head -c 4000 | od -An -v -tu1 | awk "$UTF8_TEXT_AWK" || continue
+            first=$({ base64 -d <<< "$flat" 2>/dev/null || true; } | head -n1 | cut -c1-60)
+            # Never echo content of secret-like paths into CI logs (a committed password can look like base64 of text).
+            if printf '%s' "$f" | grep -qiE "$SECRET_RE"; then first='[redacted: secret-like path, rotate + remove]'; fi
+            echo "::error file=$fp::content is base64-encoded text (decodes to: $(esc_data "$first")). Commit the decoded file."
             hits=$((hits + 1))
-          done < <(git diff --name-only --diff-filter=AM "$BASE_SHA" "$HEAD_SHA")
+          done < "$list"
+          rm -f "$list"
           echo "encoded or collapsed text files: $hits"
           [ "$hits" -eq 0 ]
