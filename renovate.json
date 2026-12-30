@@ -13,5 +13,15 @@
   "labels": [
     "dependencies"
   ],
-  "dependencyDashboard": true
+  "dependencyDashboard": true,
+  "packageRules": [
+    {
+      "description": "Dependabot owns these ecosystems (one update bot per ecosystem)",
+      "matchManagers": [
+        "composer",
+        "github-actions"
+      ],
+      "enabled": false
+    }
+  ]
 }
