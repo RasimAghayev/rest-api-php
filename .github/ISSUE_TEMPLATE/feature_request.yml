@@ -1,0 +1,18 @@
+name: Feature / improvement
+description: New capability, refactor, test, docs or governance task
+labels: ["type:feat", "triage"]
+body:
+  - type: textarea
+    id: why
+    attributes: { label: "Problem / value", description: "Who benefits and why now?" }
+    validations: { required: true }
+  - type: textarea
+    id: ac
+    attributes: { label: Acceptance criteria, value: "Given …\nWhen …\nThen …" }
+    validations: { required: true }
+  - type: textarea
+    id: notes
+    attributes: { label: Design notes / evidence / links }
+  - type: dropdown
+    id: area
+    attributes: { label: Area, options: [governance, security, architecture, testing, ci-cd, docs, feature] }
