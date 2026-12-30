@@ -1,0 +1,44 @@
+# CONSTITUTION §5 — keeps test ⊇ preview after bot updates land on preview (prevents stale test / divergence).
+name: back-merge
+on:
+  push:
+    branches: [preview]
+  schedule:
+    - cron: "0 10 * * 1"   # Monday 10:00 UTC (14:00 Asia/Baku), after Dependabot's 06:00 Asia/Baku run
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: back-merge
+  cancel-in-progress: false
+jobs:
+  back-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.AUTOMATION_TOKEN || github.token }}
+      - name: Open preview → test back-merge PR when preview has commits test lacks
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN || github.token }}
+          HAS_AUTOMATION_TOKEN: ${{ secrets.AUTOMATION_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          git fetch origin preview test
+          n=$(git rev-list --count --no-merges origin/test..origin/preview)
+          if [ "$n" -eq 0 ]; then echo "test already contains all preview work"; exit 0; fi
+          open=$(gh pr list --base test --state open --json headRefName -q '.[].headRefName')
+          if grep -q '^sync/back-merge-' <<<"$open"; then
+            echo "A back-merge PR is already open"; exit 0
+          fi
+          br="sync/back-merge-$(date -u +%Y%m%d-%H%M)"
+          git push origin "refs/remotes/origin/preview:refs/heads/$br"
+          gh pr create --base test --head "$br" \
+            --title "chore(sync): back-merge preview into test" \
+            --body "Automated back-merge (CONSTITUTION §5): preview has $n commit(s) that test lacks, typically Dependabot updates. Merge with a **merge commit**."
+          if [ "$HAS_AUTOMATION_TOKEN" != "true" ]; then
+            echo "::warning::AUTOMATION_TOKEN is not set: a PR opened by GITHUB_TOKEN does not trigger required checks. Set the secret (Actions + Dependabot)."
+          fi

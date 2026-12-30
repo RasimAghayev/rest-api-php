@@ -1,0 +1,8 @@
+name: codeql-config
+paths-ignore:
+  - "**/vendor/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "**/coverage/**"
+  - "**/*.min.js"
