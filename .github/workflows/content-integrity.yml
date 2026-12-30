@@ -1,0 +1,52 @@
+# Content integrity: fail a PR that adds or changes a text file whose content is literally base64 of text.
+# Cause seen 2026-12: files written through a hosting API without `encoding: base64` were stored as base64 text
+# (LICENSE, SECURITY.md, dependabot.yml ... unreadable and non-functional). Detector source of truth:
+# update_git_repo/.ai/tools/encoded-content/detect.sh (keep the two in sync).
+name: content-integrity
+on:
+  pull_request:
+    branches: [test, preview, main]
+permissions:
+  contents: read
+jobs:
+  encoded-text:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Reject text files stored as base64 or collapsed onto one line
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -u
+          TEXT_RE='(\.(md|markdown|mdx|ya?ml|json|jsonc|toml|txt|cff|cfg|ini|conf|sh|bash|ps1|py|js|ts|php|go|java|rb|rs|xml|html|css|sql|env\.example|editorconfig|gitignore|gitattributes|dockerignore|prettierrc|npmrc)|(^|/)(LICENSE|LICENCE|COPYING|CODEOWNERS|NOTICE|AUTHORS|Dockerfile|Makefile|Procfile)(\.[A-Za-z]+)?)$'
+          hits=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            printf '%s' "$f" | grep -qiE "$TEXT_RE" || continue
+            size=$(wc -c < "$f"); [ "$size" -ge 24 ] && [ "$size" -le 2000000 ] || continue
+            # YAML whose line breaks became spaces (one line, block style, indentation runs left inside).
+            if printf '%s' "$f" | grep -qiE '\.ya?ml$' && [ "$(wc -l < "$f")" -le 1 ] && [ "$size" -gt 60 ]; then
+              c1=$(sed 's/^\xef\xbb\xbf//' "$f" | head -c 1)
+              if [ "$c1" != "{" ] && [ "$c1" != "[" ] && grep -qE '[^ ]   +[^ ]' "$f"; then
+                echo "::error file=$f::YAML is collapsed onto one line (line breaks replaced by spaces). Restore the multi-line file."
+                hits=$((hits + 1)); continue
+              fi
+            fi
+            flat=$(tr -d ' \t\r\n' < "$f"); len=${#flat}
+            [ "$len" -ge 24 ] && [ $((len % 4)) -eq 0 ] || continue
+            printf '%s' "$flat" | grep -qE '^[A-Za-z0-9+/]+={0,2}$' || continue
+            dec=$(printf '%s' "$flat" | base64 -d 2>/dev/null | head -c 4000) || continue
+            [ -n "$dec" ] || continue
+            total=$(printf '%s' "$dec" | wc -c)
+            bad=$(printf '%s' "$dec" | LC_ALL=C tr -d '\t\n\r\040-\176\200-\377' | wc -c)
+            [ "$total" -gt 0 ] && [ $((bad * 100 / total)) -le 5 ] || continue
+            echo "::error file=$f::content is base64-encoded text (decodes to: $(printf '%s' "$dec" | head -n1 | cut -c1-60)). Commit the decoded file."
+            hits=$((hits + 1))
+          done < <(git diff --name-only --diff-filter=AM "$BASE_SHA" "$HEAD_SHA")
+          echo "encoded or collapsed text files: $hits"
+          [ "$hits" -eq 0 ]
