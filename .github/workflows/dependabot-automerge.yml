@@ -1,30 +1,199 @@
-# GR-13 — Dependabot PRs into preview auto-merge ONLY when every required check is green. Red PRs wait for review.
-# Requires: repo setting allow_auto_merge=true and required status checks on the preview ruleset.
-# Optional: Dependabot secret AUTOMATION_TOKEN (fine-grained PAT) so the merge triggers post-merge workflows.
+# GR-08 / GR-13 — Dependabot PRs into preview are merged ONLY when every other check run, commit status AND workflow
+# run on the PR head has completed green (success, neutral or skipped) and at least one Actions check succeeded.
+# Pending → wait; red → "needs-review" label + comment; major or unknown update type → never merged.
+#
+# Fail-safe ON ITS OWN: it does not need required status checks on preview and it never uses `gh pr merge --auto`.
+# gh's --auto merges IMMEDIATELY when mergeStateStatus is CLEAN, HAS_HOOKS or UNSTABLE
+# (cli/cli pkg/cmd/pr/merge/merge.go, isImmediatelyMergeable + NewMergeContext), i.e. while non-required checks are
+# still pending or already red. See .ai/skills/dependabot-automerge/SKILL.md.
+#
+# Two triggers, no long polling:
+#   pull_request — short bounded wait (MAX_WAIT_SECONDS) on the PR's own head; fast CI merges here.
+#   schedule     — a few sweeps a week (seconds per run) of every open Dependabot PR into preview; slow CI is merged here.
+#                  Scheduled workflows run from the default branch: the file must also be on main.
+# Optional secret AUTOMATION_TOKEN (fine-grained PAT, contents+pull-requests write) in BOTH the Dependabot secrets
+# (pull_request runs) and the Actions secrets (schedule runs), so the merge triggers post-merge workflows.
 name: dependabot-automerge
 on:
   pull_request:
     branches: [preview]
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "23 3,6,10 * * 1" # Monday 07:23, 10:23, 14:23 Asia/Baku, after Dependabot's 06:00 run
+    - cron: "23 6 * * 4" # Thursday, once (rebases, re-runs). ~4 short runs a week: cheap on private repos
+  workflow_dispatch:
 permissions:
   contents: write
   pull-requests: write
+  issues: write # label + comment on red PRs
+  checks: read
+  statuses: read
+  actions: read # workflow runs on the head SHA (runs without jobs have no check run)
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  automerge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.base_ref == 'preview'
+  automerge-gate:
+    # The check-run name below is excluded from the gate (SELF_CHECK); keep the two in sync.
+    name: dependabot-automerge-gate
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.actor == 'dependabot[bot]' &&
+       github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.base_ref == 'preview')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Fetch Dependabot metadata
-        id: meta
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Enable auto-merge (merge commit)
+      - name: Merge green Dependabot PRs (patch/minor only)
+        shell: bash
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN || secrets.GITHUB_TOKEN }}
-          UPDATE: ${{ steps.meta.outputs.update-type }}
-          DEPS: ${{ steps.meta.outputs.dependency-names }}
+          GH_PROMPT_DISABLED: "1"
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SELF_CHECK: dependabot-automerge-gate
+          SELF_WORKFLOW_REF: ${{ github.workflow_ref }}
+          BASE_BRANCH: preview
+          MAX_WAIT_SECONDS: "300"
+          POLL_SECONDS: "30"
+          SETTLE_SECONDS: "30"
+          CONFIRM_SECONDS: "20"
         run: |
-          echo "Dependabot $UPDATE: $DEPS"
-          gh pr merge --auto --merge "$PR_URL"
+          set -euo pipefail
+          BOT='dependabot[bot]'
+          W=$(mktemp -d)
+          ref=${SELF_WORKFLOW_REF:?}; ref=${ref%@*}
+          SELF_WORKFLOW=${ref#*/*/} # owner/repo/.github/workflows/x.yml@ref -> .github/workflows/x.yml
+
+          # ---- decision library: pure functions, NDJSON files in, one word out (unit-tested) ----
+          # update_level COMMITS -> patch | minor | major | unknown
+          #   Highest update-type in Dependabot's metadata. Every `dependency-name:` entry must have exactly one
+          #   recognised `update-type: version-update:semver-(major|minor|patch)` line, otherwise "unknown".
+          update_level() {
+            jq -rs '[ .[].message // "" | split("\n")[] ] as $l
+              | ([ $l[] | select(test("^\\s*-\\s*dependency-name:")) ] | length) as $deps
+              | ([ $l[] | select(test("^\\s*update-type:")) ] | length) as $typed
+              | [ $l[] | capture("^\\s*update-type:\\s*version-update:semver-(?<t>major|minor|patch)\\s*$") | .t ] as $t
+              | if $deps == 0 or $typed != $deps or ($t | length) != $deps then "unknown"
+                elif any($t[]; . == "major") then "major"
+                elif any($t[]; . == "minor") then "minor"
+                else "patch" end' "$1"
+          }
+          # authors_ok COMMITS -> yes | no   (every commit is Dependabot's AND signature-verified; a login alone can
+          #   be faked with a commit e-mail by anyone who can push to the branch)
+          authors_ok() {
+            jq -rs --arg bot "$BOT" \
+              'if length > 0 and all(.[]; .author == $bot and .verified == true) then "yes" else "no" end' "$1"
+          }
+          # decide_checks CHECK_RUNS STATUSES WORKFLOW_RUNS -> merge | wait | none | fail<TAB>names
+          #   check runs {name,status,conclusion,app} (latest per name); statuses {context,state} (latest per
+          #   context); workflow runs {id,path,event,status,conclusion} on the head SHA — a run that never got a job
+          #   (startup_failure, action_required, queued in a concurrency group) has NO check run, only a run.
+          #   Ignored: our own check run (name SELF_CHECK from app github-actions) and our own workflow's runs.
+          #   "none" unless at least one GitHub Actions check run really succeeded (skipped-only is not green).
+          decide_checks() {
+            jq -rn --arg self "$SELF_CHECK" --arg selfwf "$SELF_WORKFLOW" \
+              --slurpfile c "$1" --slurpfile s "$2" --slurpfile w "$3" '
+              def green: (. // "") | IN("success", "neutral", "skipped");
+              ([ $c[] | select((.name == $self and .app == "github-actions") | not) ]) as $runs
+              | ([ $w[] | .path = ((.path // "") | sub("@.*$"; "")) | select(.path != $selfwf) ]
+                 | group_by([.path, .event]) | map(max_by(.id))) as $wf
+              | ([ $runs[] | select(.status == "completed" and (.conclusion | green | not)) | .name ]
+                 + [ $wf[] | select(.status == "completed" and (.conclusion | green | not))
+                     | .path | split("/") | last ]
+                 + [ $s[] | select(.state == "failure" or .state == "error") | .context ]) as $bad
+              | ([ $runs[], $wf[] | select(.status != "completed") ]
+                 + [ $s[] | select(.state == "pending") ]) as $pending
+              | if ($bad | length) > 0 then "fail\t" + ($bad | unique | join(", "))
+                elif ($pending | length) > 0 then "wait"
+                elif ([ $runs[] | select(.app == "github-actions" and .conclusion == "success") ] | length) == 0
+                  then "none"
+                else "merge" end'
+          }
+
+          # ---- GitHub I/O (gh) ----
+          pr_head() { # prints the head SHA if the PR is still an open, non-draft Dependabot PR into BASE_BRANCH
+            gh api "repos/$REPO/pulls/$1" --jq \
+              "select(.state == \"open\" and (.draft | not) and .base.ref == \"$BASE_BRANCH\"
+                      and .user.login == \"$BOT\") | .head.sha"
+          }
+          verdict() { # verdict PR SHA -> decide_checks output, or "wait" when the API cannot be read (fail closed)
+            gh api --paginate "repos/$REPO/commits/$2/check-runs?per_page=100" \
+              --jq '.check_runs[] | {name, status, conclusion, app: .app.slug}' > "$W/runs" || { echo wait; return 0; }
+            gh api --paginate "repos/$REPO/commits/$2/status?per_page=100" \
+              --jq '.statuses[] | {context, state}' > "$W/statuses" || { echo wait; return 0; }
+            gh api --paginate "repos/$REPO/actions/runs?head_sha=$2&per_page=100" \
+              --jq '.workflow_runs[] | {id, path, event, status, conclusion}' > "$W/wfruns" || { echo wait; return 0; }
+            decide_checks "$W/runs" "$W/statuses" "$W/wfruns"
+          }
+          notify() { # notify PR SHA REASON TEXT — once per head SHA and reason; label is best effort
+            local marker="<!-- dependabot-automerge:$3:$2 -->" bodies
+            bodies=$(gh api --paginate "repos/$REPO/issues/$1/comments" --jq '.[].body') || bodies=""
+            if ! grep -qF -- "$marker" <<< "$bodies"; then
+              gh pr comment "$1" --repo "$REPO" --body "$4
+          $marker" || echo "::warning::PR #$1: could not comment"
+            fi
+            gh label create needs-review --repo "$REPO" --force --color d93f0b \
+              --description "Automation stopped; a human must review" > /dev/null 2>&1 || true
+            gh pr edit "$1" --repo "$REPO" --add-label needs-review > /dev/null || echo "::warning::PR #$1: no label"
+          }
+
+          # gate PR MAX_WAIT — merge the PR only on a confirmed all-green verdict for an unchanged head SHA
+          gate() {
+            local pr=$1 max_wait=$2 sha now v level deadline
+            sha=$(pr_head "$pr") || sha=""
+            [ -n "$sha" ] || { echo "PR #$pr: not an open Dependabot PR into $BASE_BRANCH; skip"; return 0; }
+            gh api --paginate "repos/$REPO/pulls/$pr/commits" \
+              --jq '.[] | {author: .author.login, verified: .commit.verification.verified, message: .commit.message}' > "$W/commits" || return 0
+            if [ "$(authors_ok "$W/commits")" != yes ]; then
+              notify "$pr" "$sha" authors "Auto-merge stopped: this PR has commits not authored by Dependabot. Review it by hand."
+              return 0
+            fi
+            level=$(update_level "$W/commits")
+            case "$level" in
+              patch | minor) ;;
+              major) notify "$pr" "$sha" major "Major update: never auto-merged (GR-13). Review it by hand."; return 0 ;;
+              *) notify "$pr" "$sha" unknown "Update type unknown: not auto-merged. Review it by hand."; return 0 ;;
+            esac
+            deadline=$(( $(date +%s) + max_wait ))
+            while :; do
+              v=$(verdict "$pr" "$sha")
+              if [ "$v" = merge ]; then
+                sleep "$CONFIRM_SECONDS" # a late-registering workflow gets one more chance to show up
+                [ "$(pr_head "$pr" || true)" = "$sha" ] || { echo "PR #$pr: head moved; skip"; return 0; }
+                v=$(verdict "$pr" "$sha") # the confirm read; only this verdict may merge
+              fi
+              case "$v" in
+                fail*)
+                  notify "$pr" "$sha" red "Checks failed (${v#fail?}): not auto-merged (GR-08). Needs review."
+                  return 0 ;;
+                merge)
+                  echo "PR #$pr ($level) all green at $sha: merging"
+                  gh pr merge "$pr" --repo "$REPO" --merge --match-head-commit "$sha" \
+                    || notify "$pr" "$sha" refused "GitHub refused the merge (conflict, ruleset, or a workflow-file change this token may not push). Left open; needs review."
+                  return 0 ;;
+              esac
+              now=$(date +%s)
+              if [ "$now" -ge "$deadline" ]; then
+                echo "PR #$pr: checks $v at $sha; left for the scheduled sweep"
+                return 0
+              fi
+              sleep "$POLL_SECONDS"
+              [ "$(pr_head "$pr" || true)" = "$sha" ] || { echo "PR #$pr: head moved; skip"; return 0; }
+            done
+          }
+
+          main() {
+            if [ "$EVENT" = pull_request ]; then
+              sleep "$SETTLE_SECONDS" # let the other workflows of this push register their check runs
+              gate "$PR_NUMBER" "$MAX_WAIT_SECONDS"
+            else
+              gh api --paginate "repos/$REPO/pulls?state=open&base=$BASE_BRANCH&per_page=100" \
+                --jq ".[] | select(.user.login == \"$BOT\") | .number" > "$W/prs"
+              while read -r n; do
+                gate "$n" 0 < /dev/null || echo "::warning::PR #$n: gate error"
+              done < "$W/prs"
+            fi
+          }
+          if [ "${AUTOMERGE_LIB_ONLY:-0}" != 1 ]; then main; fi
